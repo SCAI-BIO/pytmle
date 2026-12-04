@@ -6,6 +6,8 @@ import matplotlib.pyplot as plt
 from scipy.stats import norm
 from typing import Generator, List, Tuple
 
+from ._random import _spawn
+
 
 class EvaluesBenchmark:
     """
@@ -33,6 +35,7 @@ class EvaluesBenchmark:
         full_model,
         max_updates: int = 100,
         alpha: float = 0.05,
+        seed=None,
         **kwargs,
     ):
         self.rr_full = full_model.predict("rr", alpha=alpha)
@@ -54,6 +57,8 @@ class EvaluesBenchmark:
             )
         if self.skip_benchmark:
             return
+        # One independent fit seed per benchmarked feature.
+        feature_seeds = _spawn(seed, len(self.benchmark_features))
         if max_updates > 100 and self.verbose >= 1:
             warnings.warn(
                 f"Running E-values benchmark can take a long time because a PyTMLE model is fitted with up to {max_updates} for each of {len(self.benchmark_features)} features. Consider reducing the max_updates.",
@@ -69,7 +74,7 @@ class EvaluesBenchmark:
             tmle.mlflow_logging = False
             # feature is not dropped but set to np.nan for model-specific handling
             tmle._X[:, i] = np.nan
-            tmle.fit(max_updates=max_updates, **kwargs)
+            tmle.fit(max_updates=max_updates, seed=feature_seeds[i], **kwargs)
             # get ratio estimates for the benchmark model
             rr = tmle.predict("rr")
             # keep only estimates that converged

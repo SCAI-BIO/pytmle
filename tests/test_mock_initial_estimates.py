@@ -4,11 +4,11 @@ from pytmle.estimates import InitialEstimates
 
 
 @pytest.mark.parametrize("n_samples", [100, 500, 1000])
-def test_get_mock_initial_estimates(n_samples):
+def test_get_mock_initial_estimates(n_samples, seed):
     """
     Test that the function get_mock_initial_estimates returns a dictionary of correct InitialEstimates objects.
     """
-    mock_inputs = get_mock_input_data(n_samples)
+    mock_inputs = get_mock_input_data(n_samples, seed=seed)
     initial_estimates = get_mock_initial_estimates(mock_inputs)
 
     assert isinstance(initial_estimates, dict)

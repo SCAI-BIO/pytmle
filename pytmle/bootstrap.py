@@ -6,6 +6,7 @@ from scipy.stats import norm
 from tqdm import tqdm
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
+from ._random import _spawn
 from .tmle_update import tmle_update
 from .predict_ate import (
     BOOTSTRAP_SUFFIXES,
@@ -451,7 +452,7 @@ def bootstrap_draws(
     *independent*: without it every forked worker inherits one global RNG state
     and repeats the same draws (see `_as_rng`).
     """
-    seeds = np.random.SeedSequence(seed).spawn(n_bootstrap)
+    seeds = _spawn(seed, n_bootstrap)
     with ProcessPoolExecutor(max_workers=n_jobs if n_jobs > 0 else None) as executor:
         futures = [
             executor.submit(

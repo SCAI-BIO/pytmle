@@ -14,8 +14,23 @@ from copy import deepcopy
 import time
 import warnings
 
+from ._random import _seed_int, _seed_torch, _spawn
 from .pycox_wrapper import PycoxWrapper, PycoxWrapperCauseSpecific, wrap_model
 from .initial_estimates_default_models import get_default_models
+
+
+def _stratified_kfold(cv_folds: int, seed) -> StratifiedKFold:
+    """A stratified splitter whose fold assignment is reproducible.
+
+    With a seed the folds are shuffled and seeded, so a different root seed
+    gives a different partition. Without a seed the historical
+    ``shuffle=False`` split is kept unchanged.
+    """
+    if seed is None:
+        return StratifiedKFold(n_splits=cv_folds)
+    return StratifiedKFold(
+        n_splits=cv_folds, shuffle=True, random_state=_seed_int(seed)
+    )
 
 
 def fit_propensity_super_learner(
@@ -26,6 +41,7 @@ def fit_propensity_super_learner(
     return_model: bool,
     verbose: int,
     calibration_method: Optional[Literal["isotonic", "sigmoid"]] = None,
+    seed=None,
 ) -> Tuple[np.ndarray, np.ndarray, dict]:
     """
     Fit a stacking classifier to estimate the propensity scores.
@@ -46,19 +62,35 @@ def fit_propensity_super_learner(
         If true, will set verbosity to maximum level.
     calibration_method : Optional[Literal["isotonic", "sigmoid"]]
         The calibration method to use. If None, no calibration is performed. Default is None.
+    seed : optional
+        Seed for the stratified cross-validation splits and, when
+        ``base_learners`` is None, the default random forest and gradient
+        boosting learners. Default is None, which keeps the historical
+        unshuffled splits and unseeded learners.
 
     Returns
     -------
     Tuple[np.ndarray, np.ndarray, dict]
         The estimated propensity scores, the estimated inverse propensity scores, the fitted model.
     """
+    # Spawn up front, before the conditional, so the streams do not depend on
+    # whether custom base learners are used. The learner seeds come first so
+    # appending the split streams does not change them.
+    (
+        rf_seed,
+        gb_seed,
+        outer_cv_seed,
+        inner_cv_seed,
+        calibration_cv_seed,
+    ) = _spawn(seed, 5)
+    outer_cv = _stratified_kfold(cv_folds, outer_cv_seed)
     # all-nan columns are removed (relevant for E-value benchmark)
     X = X[:, ~np.isnan(X).all(axis=0)]
     if base_learners is None:
         # defaults
         base_learners = [
-            ("rf", RandomForestClassifier()),
-            ("gb", GradientBoostingClassifier()),
+            ("rf", RandomForestClassifier(random_state=_seed_int(rf_seed))),
+            ("gb", GradientBoostingClassifier(random_state=_seed_int(gb_seed))),
         ]
     else:
         base_learners = [
@@ -68,14 +100,16 @@ def fit_propensity_super_learner(
     super_learner = StackingClassifier(
         estimators=base_learners,
         final_estimator=LogisticRegression(max_iter=1000),
-        cv=cv_folds,
+        cv=_stratified_kfold(cv_folds, inner_cv_seed),
         verbose=10 if verbose else 0,
     )
 
     if calibration_method is not None:
         # Calibrate the super learner if requested (using "inner" cross-validation with same number of folds)
         super_learner = CalibratedClassifierCV(
-            super_learner, cv=cv_folds, method=calibration_method
+            super_learner,
+            cv=_stratified_kfold(cv_folds, calibration_cv_seed),
+            method=calibration_method,
         )
 
     # Use cross_val_predict to generate out-of-fold predictions
@@ -83,7 +117,7 @@ def fit_propensity_super_learner(
         super_learner,
         X,
         y,
-        cv=cv_folds,
+        cv=outer_cv,
         method="predict_proba",
         verbose=10 if verbose else 0,
         n_jobs=-1,
@@ -144,6 +178,7 @@ def fit_state_learner(
     precomputed_censoring_survival: Optional[np.ndarray] = None,
     verbose: int = 2,
     mlflow_logging: bool = False,
+    seed=None,
 ) -> Tuple[
     Optional[np.ndarray],
     Optional[np.ndarray],
@@ -201,6 +236,10 @@ def fit_state_learner(
         Verbosity level. 0: Absolutely so logging at all, 1: only warnings, 2: major execution steps, 3: execution steps, 4: everything for debugging. Default is 2.
     mlflow_logging : bool
         Whether to log the results to mlflow. Default is False.
+    seed : optional
+        Seed for the default model library (DeepHit, random survival forest)
+        and for per-fold torch training. Has no effect on user-supplied models.
+        Default is None, which leaves them unseeded.
 
     Returns
     -------
@@ -212,6 +251,17 @@ def fit_state_learner(
     """
     fit_risks_model = precomputed_event_free_survival is None
     fit_censoring_model = precomputed_censoring_survival is None
+    # Deterministic streams for the default model library, spawned up front so
+    # that a skipped model path cannot shift later streams. User-supplied
+    # models are deliberately left untouched. The shared split stream is
+    # appended last so the existing streams keep their positions.
+    (
+        construction_seed,
+        risk_fold_seed,
+        censoring_fold_seed,
+        split_seed,
+    ) = _spawn(seed, 4)
+    using_default_models = models is None and censoring_models is None
     # A time grid for the integrated Brier scores
     time_grid = np.linspace(0, max_time, 100)
     # If no models are provided, use the default models
@@ -221,6 +271,7 @@ def fit_state_learner(
             event_indicator=event_indicator,
             input_size=X.shape[1] + 1,  # number of covariates + treatment
             verbose=verbose,
+            seed=construction_seed,
         )
         if not fit_risks_model:
             risks_models = [None]
@@ -271,6 +322,15 @@ def fit_state_learner(
             "The number of models and label transformers must be the same."
         )
 
+    # One fold-training stream per model. Only the default library is seeded;
+    # user-supplied models keep their own random_state/seed.
+    if using_default_models:
+        risk_model_seeds = _spawn(risk_fold_seed, len(risks_models))
+        censoring_model_seeds = _spawn(censoring_fold_seed, len(censoring_models))
+    else:
+        risk_model_seeds = [None] * len(risks_models)
+        censoring_model_seeds = [None] * len(censoring_models)
+
     loss_list = []
     risk_models_cache_dict = {}
     censoring_models_cache_dict = {}
@@ -279,12 +339,15 @@ def fit_state_learner(
     min_loss = np.inf
 
     # one object for consistent stratified k-fold cross fitting
-    skf = StratifiedKFold(n_splits=cv_folds)
+    skf = _stratified_kfold(cv_folds, split_seed)
 
-    for risks_model, risks_labtrans in zip(risks_models, risks_label_transformers):
-        for censoring_model, censoring_labtrans in zip(
-            censoring_models, censoring_label_transformers
-        ):  
+    for risk_idx, (risks_model, risks_labtrans) in enumerate(
+        zip(risks_models, risks_label_transformers)
+    ):
+        for cens_idx, (censoring_model, censoring_labtrans) in enumerate(
+            zip(censoring_models, censoring_label_transformers)
+        ):
+
             # keep track of the time taken for each model combination
             start_time = time.time()
             # Combine the label transformers
@@ -348,6 +411,7 @@ def fit_state_learner(
                             n_epochs=n_epochs,
                             batch_size=batch_size,
                             verbose=verbose >= 4,
+                            seed=risk_model_seeds[risk_idx],
                         )
                         risk_models_cache_dict[(risks_model, combined_labtrans)] = risks_models_fitted
                     # get out-of-fold predictions
@@ -397,6 +461,7 @@ def fit_state_learner(
                             n_epochs=n_epochs,
                             batch_size=batch_size,
                             verbose=verbose >= 4,
+                            seed=censoring_model_seeds[cens_idx],
                         )
                         censoring_models_cache_dict[(censoring_model, combined_labtrans)] = censoring_models_fitted
                     # get out-of-fold predictions
@@ -539,6 +604,7 @@ def cross_fit_model(
     n_epochs: int,
     batch_size: int,
     verbose: bool,
+    seed=None,
 ):
 
     if additional_inputs is not None:
@@ -551,8 +617,10 @@ def cross_fit_model(
                 )
 
     models = {}
-    
-    for i, (train_indices, _) in enumerate(skf.split(X, trt)):
+    splits = list(skf.split(X, trt))
+    fold_seeds = _spawn(seed, len(splits))
+
+    for i, (train_indices, _) in enumerate(splits):
         X_train = X[train_indices]
         trt_train = trt[train_indices]
         event_times_train = event_times[train_indices]
@@ -578,6 +646,12 @@ def cross_fit_model(
             event_times_train.astype(np.float32),
             event_indicator_train.astype(int),
         )
+
+        # Reproducible DataLoader shuffling and dropout for the default pycox
+        # models. This is a global torch seed, so it is applied only when the
+        # caller supplied one (the default library).
+        if getattr(model_i, "model_type", None) in ("pycox_single", "pycox_cr"):
+            _seed_torch(fold_seeds[i])
 
         model_i.fit(
             input,

@@ -12,16 +12,27 @@ from pytmle.estimates import InitialEstimates, UpdatedEstimates
 from pytmle.get_influence_curve import get_eic
 
 
-def get_mock_input_data(n_samples: int = 700) -> pd.DataFrame:
-    np.random.seed(42)
+DEFAULT_SEED = 42
+
+
+@pytest.fixture()
+def seed() -> int:
+    """The single seed every test uses for data and model randomness."""
+    return DEFAULT_SEED
+
+
+def get_mock_input_data(
+    n_samples: int = 700, seed: int = DEFAULT_SEED
+) -> pd.DataFrame:
+    rng = np.random.default_rng(seed)
 
     data = {
-        "group": np.random.binomial(1, 0.5, n_samples),
-        "event_indicator": np.random.choice([0, 1, 2], n_samples, p=[0.6, 0.2, 0.2]),
-        "event_time": np.round(np.random.exponential(scale=10, size=n_samples), 2),
-        "x1": np.random.normal(0, 1, n_samples),
-        "x2": np.random.normal(0, 1, n_samples),
-        "x3": np.random.normal(0, 1, n_samples),
+        "group": rng.binomial(1, 0.5, n_samples),
+        "event_indicator": rng.choice([0, 1, 2], n_samples, p=[0.6, 0.2, 0.2]),
+        "event_time": np.round(rng.exponential(scale=10, size=n_samples), 2),
+        "x1": rng.normal(0, 1, n_samples),
+        "x2": rng.normal(0, 1, n_samples),
+        "x3": rng.normal(0, 1, n_samples),
     }
 
     df = pd.DataFrame(data)
@@ -110,9 +121,9 @@ def get_mock_initial_estimates(df: pd.DataFrame) -> Dict[int, InitialEstimates]:
     return initial_estimates
 
 @pytest.fixture()
-def mock_main_class_inputs() -> Dict[str, Any]:
-    # create mock initial estimates for testing, using default n_samples of 1000
-    df = get_mock_input_data()
+def mock_main_class_inputs(seed) -> Dict[str, Any]:
+    # create mock initial estimates for testing
+    df = get_mock_input_data(seed=seed)
     mock_inputs = {
         "initial_estimates": get_mock_initial_estimates(df),
         "target_times": [1.0, 2.0, 3.0, 10.0, 20.0],
@@ -122,9 +133,9 @@ def mock_main_class_inputs() -> Dict[str, Any]:
 
 
 @pytest.fixture()
-def mock_tmle_update_inputs() -> Dict[str, Any]:
-    # create mock initial estimates for testing, using default n_samples of 1000
-    df = get_mock_input_data()
+def mock_tmle_update_inputs(seed) -> Dict[str, Any]:
+    # create mock initial estimates for testing
+    df = get_mock_input_data(seed=seed)
 
     # Ensure the array is writeable by making a copy
     event_indicator_array = df["event_indicator"].values.copy()

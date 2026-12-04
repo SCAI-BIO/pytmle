@@ -6,6 +6,11 @@ from pytmle import PyTMLE
 from pytmle.bootstrap import BOOTSTRAP_METHODS
 from pytmle.initial_estimates_default_models import vanilla_deephit
 
+try:
+    import torch
+except ImportError:  # torch is optional
+    torch = None
+
 
 @pytest.mark.parametrize(
     "precomputed_initial_est_mask",
@@ -18,7 +23,9 @@ from pytmle.initial_estimates_default_models import vanilla_deephit
     ],
 )
 @pytest.mark.slow
-def test_fit_with_precomputed_initial_est(mock_main_class_inputs, precomputed_initial_est_mask):
+def test_fit_with_precomputed_initial_est(
+    mock_main_class_inputs, precomputed_initial_est_mask, seed
+):
     df = mock_main_class_inputs["data"][["event_time", "event_indicator", "group", "x1", "x2", "x3"]]
 
     initial_estimates = mock_main_class_inputs["initial_estimates"]
@@ -47,6 +54,7 @@ def test_fit_with_precomputed_initial_est(mock_main_class_inputs, precomputed_in
         n_bootstrap=8,
         stratified_bootstrap=True,
         cv_folds=2,
+        seed=seed,
     )
     assert tmle._fitted
     # TMLE should converge easily on the simple mock data
@@ -89,7 +97,7 @@ def test_fit_with_precomputed_initial_est(mock_main_class_inputs, precomputed_in
     ],
 )
 @pytest.mark.slow
-def test_fit_with_custom_models(mock_main_class_inputs, custom_models_mask):
+def test_fit_with_custom_models(mock_main_class_inputs, custom_models_mask, seed):
     df = mock_main_class_inputs["data"][["event_time", "event_indicator", "group", "x1", "x2", "x3"]]
 
     # test if method works for different sets of custom models
@@ -100,20 +108,25 @@ def test_fit_with_custom_models(mock_main_class_inputs, custom_models_mask):
     propensity_score_models = None
 
     if custom_models_mask[0]:
-        propensity_score_models = [SVC(), RandomForestClassifier()]
+        propensity_score_models = [
+            SVC(random_state=seed),
+            RandomForestClassifier(random_state=seed),
+        ]
     if custom_models_mask[1]:
-        dh_model, lt = vanilla_deephit(labtrans=None, 
-                                        event_indicator=df["event_indicator"].values, 
-                                        event_times=df["event_time"].values, 
-                                        input_size=4)
+        dh_model, lt = vanilla_deephit(labtrans=None,
+                                        event_indicator=df["event_indicator"].values,
+                                        event_times=df["event_time"].values,
+                                        input_size=4,
+                                        seed=seed)
         models = [dh_model]
         labtrans = [lt]
-        
+
     if custom_models_mask[2]:
-        dh_model_cens, lt_cens = vanilla_deephit(labtrans=None, 
-                                event_indicator=(df["event_indicator"]==0).values, 
-                                event_times=df["event_time"].values, 
-                                input_size=4)
+        dh_model_cens, lt_cens = vanilla_deephit(labtrans=None,
+                                event_indicator=(df["event_indicator"]==0).values,
+                                event_times=df["event_time"].values,
+                                input_size=4,
+                                seed=seed)
         censoring_models = [dh_model_cens]
         censoring_labtrans = [lt_cens]
 
@@ -122,6 +135,10 @@ def test_fit_with_custom_models(mock_main_class_inputs, custom_models_mask):
     )
 
     def tmle_fit():
+        # Custom pycox models are deliberately not re-seeded by the package;
+        # seed torch here so this test is reproducible too.
+        if torch is not None:
+            torch.manual_seed(seed)
         tmle.fit(
             max_updates=100,
             models = models,
@@ -130,6 +147,7 @@ def test_fit_with_custom_models(mock_main_class_inputs, custom_models_mask):
             censoring_labtrans = censoring_labtrans,
             propensity_score_models = propensity_score_models,
             cv_folds=2,
+            seed=seed,
     )
 
     if models is None and censoring_models is not None:
