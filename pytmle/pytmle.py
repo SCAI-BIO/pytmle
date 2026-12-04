@@ -6,6 +6,7 @@ from matplotlib.figure import Figure
 import matplotlib.pyplot as plt
 from typing import Optional, List, Dict, Tuple, Literal
 
+from ._random import _spawn, _validate_seed
 from .estimates import InitialEstimates
 from .get_initial_estimates import fit_propensity_super_learner, fit_state_learner
 from .tmle_update import tmle_update
@@ -113,6 +114,7 @@ class PyTMLE:
         self.verbose = verbose
         self._bootstrap_results = None
         self._bootstrap_draws = None
+        self.seed = None
         self._fitted = False
         self.has_converged = False
         self.step_num = 0
@@ -192,13 +194,19 @@ class PyTMLE:
         cv_folds: int,
         models,
         labtrans,
+        censoring_models,
+        censoring_labtrans,
         propensity_score_models,
         propensity_score_calibration_method: Optional[Literal["isotonic", "sigmoid"]],
         additional_inputs: Optional[Tuple],
         n_epochs: int,
         batch_size: int,
         save_models: bool,
+        seed: Optional[int] = None,
     ):
+        # Split the initial-estimate stream into independent propensity and
+        # state-learner streams.
+        propensity_seed, state_seed = _spawn(seed, 2)
         if self._initial_estimates is None:
             self._initial_estimates = {
                 self.key_1: InitialEstimates(
@@ -224,6 +232,7 @@ class PyTMLE:
                     base_learners=propensity_score_models,
                     verbose=self.verbose >= 4,
                     calibration_method=propensity_score_calibration_method,
+                    seed=propensity_seed,
                 )
             )
             self.models.update(model_dict)
@@ -314,6 +323,8 @@ class PyTMLE:
                 return_model=save_models,
                 models=models,
                 labtrans=labtrans,
+                censoring_models=censoring_models,
+                censoring_labtrans=censoring_labtrans,
                 max_time=max(self.target_times),
                 n_epochs=n_epochs,
                 batch_size=batch_size,
@@ -321,6 +332,7 @@ class PyTMLE:
                 precomputed_censoring_survival=factual_censoring_survival,
                 verbose=self.verbose,
                 mlflow_logging=self.mlflow_logging,
+                seed=state_seed,
             )
             self.models.update(model_dict)
             # update times if they were tranformed in the risk model
@@ -361,7 +373,7 @@ class PyTMLE:
         n_bootstrap: int = 100,
         n_jobs: int = 4,
         stratified_bootstrap: bool = False,
-        bootstrap_seed=None,
+        seed: Optional[int]=None,
     ):
         assert (
             self._initial_estimates is not None
@@ -383,7 +395,7 @@ class PyTMLE:
                 n_bootstrap=n_bootstrap,
                 n_jobs=n_jobs,
                 stratify_by_event=stratified_bootstrap,
-                seed=bootstrap_seed,
+                seed=seed,
                 max_updates=max_updates,
                 min_nuisance=min_nuisance,
                 one_step_eps=one_step_eps,
@@ -432,9 +444,11 @@ class PyTMLE:
         n_bootstrap: int = 100,
         n_jobs: int = 4,
         stratified_bootstrap: bool = False,
-        bootstrap_seed=None,
+        bootstrap_seed: Optional[int] = None,
         models=None,
         labtrans=None,
+        censoring_models=None,
+        censoring_labtrans=None,
         propensity_score_models=None,
         propensity_score_calibration_method: Optional[
             Literal["isotonic", "sigmoid"]
@@ -442,6 +456,7 @@ class PyTMLE:
         additional_inputs: Optional[Tuple] = None,
         n_epochs: int = 100,
         batch_size: int = 128,
+        seed: Optional[int] = None,
     ):
         """
         Fit the TMLE model.
@@ -468,13 +483,18 @@ class PyTMLE:
             Number of parallel jobs for bootstrapping. Has no effect if bootstrap is False. Default is 4.
         stratified_bootstrap : bool, optional
             Whether to perform bootstrapping stratified by event indicator. Has no effect if bootstrap is False. Default is False.
-        bootstrap_seed : optional
-            Seed for the bootstrap resampling, making it reproducible. Has no effect if
-            bootstrap is False. Default is None, which draws a fresh entropy source.
+        bootstrap_seed : Optional[int], optional
+            Deprecated. Use ``seed`` instead. Kept in its original position for
+            compatibility and treated as an alias for ``seed``; passing both with
+            different values raises ``ValueError``. Default is None.
         models : Optional, optional
             A list of models to use for the state learner. If None, use the default library. Default is None.
         labtrans : Optional, optional
             A list of labtrans objects to use for the risk model (if required; e.g., discretizer for DeepHit). If not None, needs to be one object for all models, or one object per model. Default is None.
+        censoring_models: Optional, optional
+            A list of models to use for the censoring model. If None, use the same models for risk and censoring (default library if models is None). Default is None.
+        censoring_labtrans: Optional, optional
+            A list of labtrans objects to use for the censoring model (if required; e.g., discretizer for DeepHit). If not None, needs to be one object for all models, or one object per model. Default is None.
         propensity_score_models : Optional, optional
             A list of models to use for the propensity score stacking classifier. If None, use the default library. Default is None.
         propensity_score_calibration_method : Optional[Literal["isotonic", "sigmoid"]], optional
@@ -485,31 +505,63 @@ class PyTMLE:
             Number of epochs for training models in each cross fitting fold (if applicable). Default is 100.
         batch_size : int, optional
             Batch size for training models in each cross fitting fold (if applicable). Default is 128.
+        seed : Optional[int], optional
+            Seed for every random process the package controls: the default
+            propensity-score learners, the default risk and censoring models,
+            per-fold training of the default neural models, the second-stage
+            bootstrap when ``bootstrap`` is True, and each E-values benchmark
+            refit. Default is None, which draws fresh entropy and preserves the
+            historical unseeded behavior. Custom estimators supplied through
+            ``models``, ``censoring_models``, or ``propensity_score_models``
+            are used unchanged; give those objects their own ``random_state``
+            or ``seed`` to make them reproducible.
         """
         if self._fitted:
             raise RuntimeError(
                 "Model has already been fitted. fit() can only be called once."
             )
+        if bootstrap_seed is not None:
+            if seed is not None and seed != bootstrap_seed:
+                raise ValueError(
+                    "Received conflicting values for `seed` and the deprecated "
+                    f"`bootstrap_seed` ({seed!r} != {bootstrap_seed!r}); "
+                    "pass only `seed`."
+                )
+            warnings.warn(
+                "PyTMLE.fit(bootstrap_seed=...) is deprecated and will be removed "
+                "in a future release. Use seed=... instead.",
+                FutureWarning,
+                stacklevel=2,
+            )
+            seed = bootstrap_seed
+        seed = _validate_seed(seed)
+        self.seed = seed
+        # Independent streams for initial estimates, bootstrap, and the
+        # E-values benchmark refits.
+        seed_for_initial, seed_for_bootstrap, seed_for_evalues = _spawn(seed, 3)
         self._get_initial_estimates(
             cv_folds,
             save_models=save_models,
             models=models,
             labtrans=labtrans,
+            censoring_models=censoring_models,
+            censoring_labtrans=censoring_labtrans,
             propensity_score_models=propensity_score_models,
             propensity_score_calibration_method=propensity_score_calibration_method,
             additional_inputs=additional_inputs,
             n_epochs=n_epochs,
             batch_size=batch_size,
+            seed=seed_for_initial,
         )
         self._update_estimates(
-            max_updates,
-            min_nuisance,
-            one_step_eps,
-            bootstrap,
-            n_bootstrap,
-            n_jobs,
-            stratified_bootstrap,
-            bootstrap_seed,
+            max_updates=max_updates,
+            min_nuisance=min_nuisance,
+            one_step_eps=one_step_eps,
+            bootstrap=bootstrap,
+            n_bootstrap=n_bootstrap,
+            n_jobs=n_jobs,
+            stratified_bootstrap=stratified_bootstrap,
+            seed=seed_for_bootstrap,
         )
         self._fitted = True
 
@@ -527,11 +579,14 @@ class PyTMLE:
                 n_jobs=n_jobs,
                 stratified_bootstrap=stratified_bootstrap,
                 models=models,
+                labtrans=labtrans,
+                censoring_models=censoring_models,
+                censoring_labtrans=censoring_labtrans,
                 propensity_score_models=propensity_score_models,
                 propensity_score_calibration_method=propensity_score_calibration_method,
-                labtrans=labtrans,
                 n_epochs=n_epochs,
                 batch_size=batch_size,
+                seed=seed_for_evalues,
             )
 
     def predict(
