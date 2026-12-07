@@ -4,7 +4,7 @@ All package-owned randomness is derived from the single root seed passed to
 ``PyTMLE.fit(seed=...)``.  :func:`_spawn` splits that root into independent
 ``np.random.SeedSequence`` streams, and :func:`_seed_int` converts a stream
 into the plain non-negative integer that scikit-learn's ``random_state`` and
-``torch.manual_seed`` expect.
+tausurv's ``fit(seed=...)`` expect.
 
 ``None`` is propagated unchanged everywhere, so omitting the seed keeps the
 historical fresh-entropy behaviour.
@@ -81,14 +81,3 @@ def _seed_int(seed: SeedLike) -> Optional[int]:
     if 0 <= seed < 2**32:
         return seed
     return int(np.random.SeedSequence(seed).generate_state(1, dtype=np.uint32)[0])
-
-
-def _seed_torch(seed: SeedLike) -> None:
-    """Seed torch's global RNG, if torch is installed and a seed is given."""
-    if seed is None:
-        return
-    try:
-        import torch
-    except ImportError:
-        return
-    torch.manual_seed(_seed_int(seed))

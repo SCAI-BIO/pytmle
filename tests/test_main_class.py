@@ -1,15 +1,17 @@
 import pytest
 from sklearn.svm import SVC
 from sklearn.ensemble import RandomForestClassifier
+from tausurv.linear import CoxPH
 
 from pytmle import PyTMLE
 from pytmle.bootstrap import BOOTSTRAP_METHODS
-from pytmle.initial_estimates_default_models import vanilla_deephit
 
 try:
-    import torch
-except ImportError:  # torch is optional
-    torch = None
+    import torch  # noqa: F401
+except ImportError:  # torch is optional; only the default DeepHit needs it
+    HAS_TORCH = False
+else:
+    HAS_TORCH = True
 
 
 @pytest.mark.parametrize(
@@ -102,9 +104,7 @@ def test_fit_with_custom_models(mock_main_class_inputs, custom_models_mask, seed
 
     # test if method works for different sets of custom models
     models = None
-    labtrans = None
     censoring_models = None
-    censoring_labtrans = None
     propensity_score_models = None
 
     if custom_models_mask[0]:
@@ -113,38 +113,20 @@ def test_fit_with_custom_models(mock_main_class_inputs, custom_models_mask, seed
             RandomForestClassifier(random_state=seed),
         ]
     if custom_models_mask[1]:
-        dh_model, lt = vanilla_deephit(labtrans=None,
-                                        event_indicator=df["event_indicator"].values,
-                                        event_times=df["event_time"].values,
-                                        input_size=4,
-                                        seed=seed)
-        models = [dh_model]
-        labtrans = [lt]
+        models = [CoxPH()]
 
     if custom_models_mask[2]:
-        dh_model_cens, lt_cens = vanilla_deephit(labtrans=None,
-                                event_indicator=(df["event_indicator"]==0).values,
-                                event_times=df["event_time"].values,
-                                input_size=4,
-                                seed=seed)
-        censoring_models = [dh_model_cens]
-        censoring_labtrans = [lt_cens]
+        censoring_models = [CoxPH()]
 
     tmle = PyTMLE(
         data=df, target_times=[1.0, 2.0, 3.0],
     )
 
     def tmle_fit():
-        # Custom pycox models are deliberately not re-seeded by the package;
-        # seed torch here so this test is reproducible too.
-        if torch is not None:
-            torch.manual_seed(seed)
         tmle.fit(
             max_updates=100,
             models = models,
-            labtrans = labtrans,
             censoring_models = censoring_models,
-            censoring_labtrans = censoring_labtrans,
             propensity_score_models = propensity_score_models,
             cv_folds=2,
             seed=seed,
@@ -161,17 +143,18 @@ def test_fit_with_custom_models(mock_main_class_inputs, custom_models_mask, seed
     elif models is not None:
         tmle_fit()
 
-        # check that only DeepHit was fitted, not the other learners from the default library
+        # check that only the custom CoxPH models were fitted
         fitted_models_df = tmle.state_learner_cv_fit
-        assert ("DeepHit" in list(fitted_models_df["risks_model"])) and ("DeepHit" in list(fitted_models_df["censoring_model"]))
-        assert ("CoxPHSurvivalAnalysis" not in list(fitted_models_df["risks_model"])) and ("CoxPHSurvivalAnalysis" not in list(fitted_models_df["censoring_model"]))
+        assert ("CoxPH" in list(fitted_models_df["risks_model"])) and ("CoxPH" in list(fitted_models_df["censoring_model"]))
         assert ("RandomSurvivalForest" not in list(fitted_models_df["risks_model"])) and ("RandomSurvivalForest" not in list(fitted_models_df["censoring_model"]))
+        assert ("DeepHit" not in list(fitted_models_df["risks_model"])) and ("DeepHit" not in list(fitted_models_df["censoring_model"]))
     else:
         tmle_fit()
 
         # check that the default library was fitted
         fitted_models_df = tmle.state_learner_cv_fit
-        assert ("DeepHit" in list(fitted_models_df["risks_model"])) and ("DeepHit" in list(fitted_models_df["censoring_model"]))
-        assert ("CoxPHSurvivalAnalysis" in list(fitted_models_df["risks_model"])) and ("CoxPHSurvivalAnalysis" in list(fitted_models_df["censoring_model"]))
+        assert ("CoxPH" in list(fitted_models_df["risks_model"])) and ("CoxPH" in list(fitted_models_df["censoring_model"]))
         assert ("RandomSurvivalForest"  in list(fitted_models_df["risks_model"])) and ("RandomSurvivalForest"  in list(fitted_models_df["censoring_model"]))
+        if HAS_TORCH:
+            assert ("DeepHit" in list(fitted_models_df["risks_model"])) and ("DeepHit" in list(fitted_models_df["censoring_model"]))
 

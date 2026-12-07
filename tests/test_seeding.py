@@ -60,42 +60,6 @@ def test_different_seed_changes_draws(mock_main_class_inputs):
         pd.testing.assert_frame_equal(_sorted_draws(first), _sorted_draws(second))
 
 
-def test_bootstrap_seed_is_alias_and_warns(mock_main_class_inputs):
-    data = mock_main_class_inputs["data"][COVARIATES].copy()
-    initial_estimates = copy.deepcopy(mock_main_class_inputs["initial_estimates"])
-    tmle = PyTMLE(
-        data=data,
-        target_times=TARGET_TIMES,
-        initial_estimates=initial_estimates,
-    )
-    with pytest.warns(FutureWarning, match="bootstrap_seed"):
-        tmle.fit(
-            max_updates=20,
-            cv_folds=2,
-            bootstrap=True,
-            n_bootstrap=4,
-            n_jobs=1,
-            stratified_bootstrap=True,
-            bootstrap_seed=7,
-        )
-
-    reference = _fit_bootstrap(mock_main_class_inputs, seed=7)
-    assert tmle.seed == 7
-    pd.testing.assert_frame_equal(_sorted_draws(tmle), _sorted_draws(reference))
-
-
-def test_seed_conflict_raises(mock_main_class_inputs):
-    data = mock_main_class_inputs["data"][COVARIATES].copy()
-    initial_estimates = copy.deepcopy(mock_main_class_inputs["initial_estimates"])
-    tmle = PyTMLE(
-        data=data,
-        target_times=TARGET_TIMES,
-        initial_estimates=initial_estimates,
-    )
-    with pytest.raises(ValueError, match="conflicting"):
-        tmle.fit(seed=1, bootstrap_seed=2)
-
-
 def test_default_propensity_learners_seeded(mock_main_class_inputs):
     df = mock_main_class_inputs["data"]
     X = df[["x1", "x2", "x3"]].to_numpy()
@@ -140,6 +104,23 @@ def test_stratified_kfold_is_seeded():
     # Without a seed the historical unshuffled split is retained.
     assert unseeded == splits(_stratified_kfold(3, None))
     assert first != unseeded
+
+
+def test_evalues_benchmark_accepts_root_seed(mock_main_class_inputs):
+    """Spawned E-value seeds must be converted to integer fit seeds."""
+    data = mock_main_class_inputs["data"][COVARIATES].copy()
+    initial_estimates = copy.deepcopy(mock_main_class_inputs["initial_estimates"])
+    tmle = PyTMLE(
+        data=data,
+        target_times=TARGET_TIMES,
+        initial_estimates=initial_estimates,
+        evalues_benchmark=True,
+    )
+    tmle.fit(max_updates=10, cv_folds=2, seed=7)
+
+    results = tmle.evalues_benchmark.benchmarking_results
+    assert results is not None
+    assert set(results["benchmark_feature"]) == {"x1", "x2", "x3"}
 
 
 @pytest.mark.slow

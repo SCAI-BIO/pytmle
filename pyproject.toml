@@ -1,9 +1,9 @@
 [project]
 name = "pytmle"
-version = "0.7.0"
+version = "1.0.0"
 description = "A Flexible Python Implementation of Targeted Estimation for Survival and Competing Risks Analysis"
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.12"
 license = { text = "Apache-2.0" }
 dependencies = [
     "matplotlib>=3.5.0",
@@ -11,10 +11,9 @@ dependencies = [
     "numpy>=1.22.3",
     "pandas>=1.3.4",
     "pandoc>=2.4",
-    "pycox",
     "scikit-learn>=1.2.2",
-    "scikit-survival>=0.21.0",
     "seaborn>=0.11",
+    "tausurv>=0.2.0",
     "tqdm>=4.67.1",
 ]
 
@@ -24,12 +23,8 @@ dev = [
     "pytest>=8.3.5",
     "torch>=2.6.0",
 ]
-tausurv = [
-    "tausurv>=0.1.0 ; python_full_version >= '3.12'",
-]
 
 [tool.uv.sources]
-pycox = { git = "https://github.com/pooya-mohammadi/pycox" }
 torch = { index = "pytorch-cpu" }
 
 [tool.setuptools]

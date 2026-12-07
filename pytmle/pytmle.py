@@ -5,6 +5,8 @@ import pandas as pd
 from matplotlib.figure import Figure
 import matplotlib.pyplot as plt
 from typing import Optional, List, Dict, Tuple, Literal
+from tausurv import SurvivalPredictor
+from sklearn.base import ClassifierMixin
 
 from ._random import _spawn, _validate_seed
 from .estimates import InitialEstimates
@@ -193,12 +195,9 @@ class PyTMLE:
         self,
         cv_folds: int,
         models,
-        labtrans,
         censoring_models,
-        censoring_labtrans,
         propensity_score_models,
         propensity_score_calibration_method: Optional[Literal["isotonic", "sigmoid"]],
-        additional_inputs: Optional[Tuple],
         n_epochs: int,
         batch_size: int,
         save_models: bool,
@@ -311,20 +310,16 @@ class PyTMLE:
                 cens_surv_1,
                 cens_surv_0,
                 model_dict,
-                labtrans,
                 self.state_learner_cv_fit,
             ) = fit_state_learner(
                 X=self._X,
                 trt=self._group,
                 event_times=self._event_times,
                 event_indicator=self._event_indicator,
-                additional_inputs=additional_inputs,
                 cv_folds=cv_folds,
                 return_model=save_models,
                 models=models,
-                labtrans=labtrans,
                 censoring_models=censoring_models,
-                censoring_labtrans=censoring_labtrans,
                 max_time=max(self.target_times),
                 n_epochs=n_epochs,
                 batch_size=batch_size,
@@ -335,10 +330,6 @@ class PyTMLE:
                 seed=state_seed,
             )
             self.models.update(model_dict)
-            # update times if they were tranformed in the risk model
-            if labtrans is not None:
-                self._initial_estimates[self.key_1].times = labtrans.cuts
-                self._initial_estimates[self.key_0].times = labtrans.cuts
             if hazards_1 is not None and hazards_0 is not None:
                 self._initial_estimates[self.key_1].hazards = hazards_1
                 self._initial_estimates[self.key_0].hazards = hazards_0
@@ -356,13 +347,6 @@ class PyTMLE:
                 self._initial_estimates[self.key_0].censoring_survival_function = (
                     cens_surv_0
                 )
-
-        # there may be changes if times were transformed
-        if labtrans is not None:
-            binned_times, _ = labtrans.transform(
-                self._event_times, self._event_indicator
-            )
-            self._event_times = labtrans.cuts[binned_times]
 
     def _update_estimates(
         self,
@@ -444,16 +428,12 @@ class PyTMLE:
         n_bootstrap: int = 100,
         n_jobs: int = 4,
         stratified_bootstrap: bool = False,
-        bootstrap_seed: Optional[int] = None,
-        models=None,
-        labtrans=None,
-        censoring_models=None,
-        censoring_labtrans=None,
-        propensity_score_models=None,
+        models: Optional[List[SurvivalPredictor]] = None,
+        censoring_models: Optional[List[SurvivalPredictor]] = None,
+        propensity_score_models: Optional[List[ClassifierMixin]] = None,
         propensity_score_calibration_method: Optional[
             Literal["isotonic", "sigmoid"]
         ] = None,
-        additional_inputs: Optional[Tuple] = None,
         n_epochs: int = 100,
         batch_size: int = 128,
         seed: Optional[int] = None,
@@ -483,24 +463,14 @@ class PyTMLE:
             Number of parallel jobs for bootstrapping. Has no effect if bootstrap is False. Default is 4.
         stratified_bootstrap : bool, optional
             Whether to perform bootstrapping stratified by event indicator. Has no effect if bootstrap is False. Default is False.
-        bootstrap_seed : Optional[int], optional
-            Deprecated. Use ``seed`` instead. Kept in its original position for
-            compatibility and treated as an alias for ``seed``; passing both with
-            different values raises ``ValueError``. Default is None.
-        models : Optional, optional
-            A list of models to use for the state learner. If None, use the default library. Default is None.
-        labtrans : Optional, optional
-            A list of labtrans objects to use for the risk model (if required; e.g., discretizer for DeepHit). If not None, needs to be one object for all models, or one object per model. Default is None.
-        censoring_models: Optional, optional
-            A list of models to use for the censoring model. If None, use the same models for risk and censoring (default library if models is None). Default is None.
-        censoring_labtrans: Optional, optional
-            A list of labtrans objects to use for the censoring model (if required; e.g., discretizer for DeepHit). If not None, needs to be one object for all models, or one object per model. Default is None.
-        propensity_score_models : Optional, optional
+        models : Optional[List[SurvivalPredictor]], optional
+            A list of tausurv survival models to use for the state learner. If None, use the default library. Default is None.
+        censoring_models: Optional[List[SurvivalPredictor]], optional
+            A list of tausurv models to use for the censoring model. If None, use the same models for risk and censoring (default library if models is None). Default is None.
+        propensity_score_models : Optional[List[ClassifierMixin]], optional
             A list of models to use for the propensity score stacking classifier. If None, use the default library. Default is None.
         propensity_score_calibration_method : Optional[Literal["isotonic", "sigmoid"]], optional
             The calibration method to use for the propensity score model. If None, no calibration is performed. Default is None.
-        additional_inputs : Optional[Tuple], optional
-            Additional inputs for the risk and censoring models. Can be tuple of torch.Tensors or np.ndarray, but has to be compatible with torchtuples. Default is None.
         n_epochs : int, optional
             Number of epochs for training models in each cross fitting fold (if applicable). Default is 100.
         batch_size : int, optional
@@ -510,8 +480,8 @@ class PyTMLE:
             propensity-score learners, the default risk and censoring models,
             per-fold training of the default neural models, the second-stage
             bootstrap when ``bootstrap`` is True, and each E-values benchmark
-            refit. Default is None, which draws fresh entropy and preserves the
-            historical unseeded behavior. Custom estimators supplied through
+            refit. Default is None, which leaves the learners unseeded (tausurv
+            neural models then use their own default seed). Custom estimators supplied through
             ``models``, ``censoring_models``, or ``propensity_score_models``
             are used unchanged; give those objects their own ``random_state``
             or ``seed`` to make them reproducible.
@@ -520,20 +490,6 @@ class PyTMLE:
             raise RuntimeError(
                 "Model has already been fitted. fit() can only be called once."
             )
-        if bootstrap_seed is not None:
-            if seed is not None and seed != bootstrap_seed:
-                raise ValueError(
-                    "Received conflicting values for `seed` and the deprecated "
-                    f"`bootstrap_seed` ({seed!r} != {bootstrap_seed!r}); "
-                    "pass only `seed`."
-                )
-            warnings.warn(
-                "PyTMLE.fit(bootstrap_seed=...) is deprecated and will be removed "
-                "in a future release. Use seed=... instead.",
-                FutureWarning,
-                stacklevel=2,
-            )
-            seed = bootstrap_seed
         seed = _validate_seed(seed)
         self.seed = seed
         # Independent streams for initial estimates, bootstrap, and the
@@ -543,12 +499,9 @@ class PyTMLE:
             cv_folds,
             save_models=save_models,
             models=models,
-            labtrans=labtrans,
             censoring_models=censoring_models,
-            censoring_labtrans=censoring_labtrans,
             propensity_score_models=propensity_score_models,
             propensity_score_calibration_method=propensity_score_calibration_method,
-            additional_inputs=additional_inputs,
             n_epochs=n_epochs,
             batch_size=batch_size,
             seed=seed_for_initial,
@@ -579,9 +532,7 @@ class PyTMLE:
                 n_jobs=n_jobs,
                 stratified_bootstrap=stratified_bootstrap,
                 models=models,
-                labtrans=labtrans,
                 censoring_models=censoring_models,
-                censoring_labtrans=censoring_labtrans,
                 propensity_score_models=propensity_score_models,
                 propensity_score_calibration_method=propensity_score_calibration_method,
                 n_epochs=n_epochs,

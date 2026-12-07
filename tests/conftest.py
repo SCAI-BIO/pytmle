@@ -5,8 +5,7 @@ from typing import Dict, Any
 import numpy as np
 import pandas as pd
 from sklearn.linear_model import LogisticRegression
-from sksurv.linear_model import CoxPHSurvivalAnalysis
-from sksurv.util import Surv
+from tausurv.linear import CoxPH
 
 from pytmle.estimates import InitialEstimates, UpdatedEstimates
 from pytmle.get_influence_curve import get_eic
@@ -48,73 +47,62 @@ def get_mock_initial_estimates(df: pd.DataFrame) -> Dict[int, InitialEstimates]:
     treatment_model = LogisticRegression()
     treatment_model.fit(df[["x1", "x2", "x3"]], df["group"])
     propensity_scores = treatment_model.predict_proba(df[["x1", "x2", "x3"]])
-    #propensity_scores[df["group"] == 0] = 1 - propensity_scores[df["group"] == 0]
 
-    # Estimate censoring survival function using Cox regression from scikit-survival
-    # Create structured arrays for survival analysis
-    df["censored"] = df["event_indicator"] == 0
-    df["event_1"] = df["event_indicator"] == 1
-    df["event_2"] = df["event_indicator"] == 2
-    survival_data_censoring = Surv.from_dataframe("censored", "event_time", df)
-    survival_data_event_1 = Surv.from_dataframe("event_1", "event_time", df)
-    survival_data_event_2 = Surv.from_dataframe("event_2", "event_time", df)
+    # One explicit grid shared by all nuisance functions: tausurv CoxPH's
+    # ``times_`` only spans the model's own unique event times, which differs
+    # between the censoring and cause-specific fits.
+    covariate_columns = ["group", "x1", "x2", "x3"]
+    X = df[covariate_columns].to_numpy()
+    X_1 = df[["group_1", "x1", "x2", "x3"]].to_numpy()
+    X_0 = df[["group_0", "x1", "x2", "x3"]].to_numpy()
+    event_times = df["event_time"].to_numpy()
+    times = np.unique(event_times)
 
-    # Fit Cox proportional hazards model to estimate censoring survival function
-    cph_censoring = CoxPHSurvivalAnalysis()
-    cph_censoring.fit(df[["group", "x1", "x2", "x3"]].values, survival_data_censoring)
-    # Predict censoring survival function for both potential outcomes
+    # Estimate censoring survival function with cause-specific tausurv CoxPH
+    cph_censoring = CoxPH()
+    cph_censoring.fit(X, event_times, (df["event_indicator"] == 0).to_numpy())
     censoring_survival_function_1 = cph_censoring.predict_survival_function(
-        df[["group_1", "x1", "x2", "x3"]].values, return_array=True
+        X_1, times=times
     )
     censoring_survival_function_0 = cph_censoring.predict_survival_function(
-        df[["group_0", "x1", "x2", "x3"]].values, return_array=True
+        X_0, times=times
     )
 
-    # Fit cause-specific Cox proportional hazards model to estimate event 1 hazards
-    cph_event_1 = CoxPHSurvivalAnalysis()
-    cph_event_1.fit(df[["group", "x1", "x2", "x3"]].values, survival_data_event_1)
-    # Predict event 1 hazards for both potential outcomes
-    event_1_cum_hazards_1 = cph_event_1.predict_cumulative_hazard_function(
-        df[["group_1", "x1", "x2", "x3"]].values, return_array=True
-    )
-    event_1_cum_hazards_0 = cph_event_1.predict_cumulative_hazard_function(
-        df[["group_0", "x1", "x2", "x3"]].values, return_array=True
-    )
-    event_1_hazards_1 = np.diff(event_1_cum_hazards_1, prepend=0)
-    event_1_hazards_0 = np.diff(event_1_cum_hazards_0, prepend=0)
+    # Fit cause-specific Cox proportional hazards models for each event type
+    cause_cumhaz_1 = []
+    cause_cumhaz_0 = []
+    for cause in (1, 2):
+        cph_event = CoxPH()
+        cph_event.fit(
+            X, event_times, (df["event_indicator"] == cause).to_numpy()
+        )
+        cause_cumhaz_1.append(
+            cph_event.predict_cumulative_hazard(X_1, times=times)
+        )
+        cause_cumhaz_0.append(
+            cph_event.predict_cumulative_hazard(X_0, times=times)
+        )
 
-    # Fit cause-specific Cox proportional hazards model to estimate event 2 hazards
-    cph_event_2 = CoxPHSurvivalAnalysis()
-    cph_event_2.fit(df[["group", "x1", "x2", "x3"]].values, survival_data_event_2)
-    # Predict event 1 hazards for both potential outcomes
-    event_2_cum_hazards_1 = cph_event_2.predict_cumulative_hazard_function(
-        df[["group_1", "x1", "x2", "x3"]].values, return_array=True
-    )
-    event_2_cum_hazards_0 = cph_event_2.predict_cumulative_hazard_function(
-        df[["group_0", "x1", "x2", "x3"]].values, return_array=True
-    )
-    event_2_hazards_1 = np.diff(event_2_cum_hazards_1, prepend=0)
-    event_2_hazards_0 = np.diff(event_2_cum_hazards_0, prepend=0)
+    cumhaz_1 = np.stack(cause_cumhaz_1, axis=-1)
+    cumhaz_0 = np.stack(cause_cumhaz_0, axis=-1)
+    event_1_hazards_1 = np.diff(cumhaz_1, axis=1, prepend=0)
+    event_1_hazards_0 = np.diff(cumhaz_0, axis=1, prepend=0)
 
     initial_estimates_1 = InitialEstimates(
         propensity_scores=propensity_scores[:, 1],
         censoring_survival_function=censoring_survival_function_1,
-        event_free_survival_function=np.exp(
-            -(event_1_cum_hazards_1 + event_2_cum_hazards_1)
-        ),
-        hazards=np.stack((event_1_hazards_1, event_2_hazards_1), axis=-1),
+        event_free_survival_function=np.exp(-cumhaz_1.sum(axis=-1)),
+        hazards=event_1_hazards_1,
         g_star_obs=df["group"].to_numpy(),
-        times=cph_censoring.unique_times_,
+        times=times,
     )
     initial_estimates_0 = InitialEstimates(
         propensity_scores=propensity_scores[:, 0],
         censoring_survival_function=censoring_survival_function_0,
-        event_free_survival_function=np.exp(
-            -(event_1_cum_hazards_0 + event_2_cum_hazards_0)
-        ),
-        hazards=np.stack((event_1_hazards_0, event_2_hazards_0), axis=-1),
+        event_free_survival_function=np.exp(-cumhaz_0.sum(axis=-1)),
+        hazards=event_1_hazards_0,
         g_star_obs=1 - df["group"].to_numpy(),
-        times=cph_censoring.unique_times_,
+        times=times,
     )
 
     initial_estimates = {0: initial_estimates_0, 1: initial_estimates_1}
@@ -139,7 +127,7 @@ def mock_tmle_update_inputs(seed) -> Dict[str, Any]:
 
     # Ensure the array is writeable by making a copy
     event_indicator_array = df["event_indicator"].values.copy()
-    
+
     mock_inputs = {
         "initial_estimates": get_mock_initial_estimates(df),
         "target_times": [1.0, 2.0, 3.0, 10.0, 20.0],
