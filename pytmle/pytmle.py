@@ -426,7 +426,6 @@ class PyTMLE:
         n_bootstrap: int = 100,
         n_jobs: int = 4,
         stratified_bootstrap: bool = False,
-        bootstrap_seed: Optional[int] = None,
         models=None,
         censoring_models=None,
         propensity_score_models=None,
@@ -462,10 +461,6 @@ class PyTMLE:
             Number of parallel jobs for bootstrapping. Has no effect if bootstrap is False. Default is 4.
         stratified_bootstrap : bool, optional
             Whether to perform bootstrapping stratified by event indicator. Has no effect if bootstrap is False. Default is False.
-        bootstrap_seed : Optional[int], optional
-            Deprecated. Use ``seed`` instead. Kept in its original position for
-            compatibility and treated as an alias for ``seed``; passing both with
-            different values raises ``ValueError``. Default is None.
         models : Optional, optional
             A list of tausurv survival models to use for the state learner. If None, use the default library. Default is None.
         censoring_models: Optional, optional
@@ -493,20 +488,6 @@ class PyTMLE:
             raise RuntimeError(
                 "Model has already been fitted. fit() can only be called once."
             )
-        if bootstrap_seed is not None:
-            if seed is not None and seed != bootstrap_seed:
-                raise ValueError(
-                    "Received conflicting values for `seed` and the deprecated "
-                    f"`bootstrap_seed` ({seed!r} != {bootstrap_seed!r}); "
-                    "pass only `seed`."
-                )
-            warnings.warn(
-                "PyTMLE.fit(bootstrap_seed=...) is deprecated and will be removed "
-                "in a future release. Use seed=... instead.",
-                FutureWarning,
-                stacklevel=2,
-            )
-            seed = bootstrap_seed
         seed = _validate_seed(seed)
         self.seed = seed
         # Independent streams for initial estimates, bootstrap, and the

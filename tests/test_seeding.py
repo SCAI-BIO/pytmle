@@ -60,42 +60,6 @@ def test_different_seed_changes_draws(mock_main_class_inputs):
         pd.testing.assert_frame_equal(_sorted_draws(first), _sorted_draws(second))
 
 
-def test_bootstrap_seed_is_alias_and_warns(mock_main_class_inputs):
-    data = mock_main_class_inputs["data"][COVARIATES].copy()
-    initial_estimates = copy.deepcopy(mock_main_class_inputs["initial_estimates"])
-    tmle = PyTMLE(
-        data=data,
-        target_times=TARGET_TIMES,
-        initial_estimates=initial_estimates,
-    )
-    with pytest.warns(FutureWarning, match="bootstrap_seed"):
-        tmle.fit(
-            max_updates=20,
-            cv_folds=2,
-            bootstrap=True,
-            n_bootstrap=4,
-            n_jobs=1,
-            stratified_bootstrap=True,
-            bootstrap_seed=7,
-        )
-
-    reference = _fit_bootstrap(mock_main_class_inputs, seed=7)
-    assert tmle.seed == 7
-    pd.testing.assert_frame_equal(_sorted_draws(tmle), _sorted_draws(reference))
-
-
-def test_seed_conflict_raises(mock_main_class_inputs):
-    data = mock_main_class_inputs["data"][COVARIATES].copy()
-    initial_estimates = copy.deepcopy(mock_main_class_inputs["initial_estimates"])
-    tmle = PyTMLE(
-        data=data,
-        target_times=TARGET_TIMES,
-        initial_estimates=initial_estimates,
-    )
-    with pytest.raises(ValueError, match="conflicting"):
-        tmle.fit(seed=1, bootstrap_seed=2)
-
-
 def test_default_propensity_learners_seeded(mock_main_class_inputs):
     df = mock_main_class_inputs["data"]
     X = df[["x1", "x2", "x3"]].to_numpy()
