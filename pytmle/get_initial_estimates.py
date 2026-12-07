@@ -314,8 +314,8 @@ def fit_state_learner(
     event_indicator: np.ndarray,
     cv_folds: int,
     return_model: bool,
-    models,
-    censoring_models,
+    models: Optional[List[SurvivalPredictor]],
+    censoring_models: Optional[List[SurvivalPredictor]],
     max_time: float,
     n_epochs: int = 100,
     batch_size: int = 128,
@@ -354,9 +354,9 @@ def fit_state_learner(
         The number of cross-validation folds..
     return_model : bool
         Whether to return the fitted model.
-    models :
+    models : Optional[List[SurvivalPredictor]]
         The risk models (also used for censoring if not specified separately).
-    censoring_models :
+    censoring_models : Optional[List[SurvivalPredictor]]
         The censoring models.
     max_time :
         The time up to which the hazard functions are evaluated.

@@ -5,6 +5,8 @@ import pandas as pd
 from matplotlib.figure import Figure
 import matplotlib.pyplot as plt
 from typing import Optional, List, Dict, Tuple, Literal
+from tausurv import SurvivalPredictor
+from sklearn.base import ClassifierMixin
 
 from ._random import _spawn, _validate_seed
 from .estimates import InitialEstimates
@@ -426,9 +428,9 @@ class PyTMLE:
         n_bootstrap: int = 100,
         n_jobs: int = 4,
         stratified_bootstrap: bool = False,
-        models=None,
-        censoring_models=None,
-        propensity_score_models=None,
+        models: Optional[List[SurvivalPredictor]] = None,
+        censoring_models: Optional[List[SurvivalPredictor]] = None,
+        propensity_score_models: Optional[List[ClassifierMixin]] = None,
         propensity_score_calibration_method: Optional[
             Literal["isotonic", "sigmoid"]
         ] = None,
@@ -461,11 +463,11 @@ class PyTMLE:
             Number of parallel jobs for bootstrapping. Has no effect if bootstrap is False. Default is 4.
         stratified_bootstrap : bool, optional
             Whether to perform bootstrapping stratified by event indicator. Has no effect if bootstrap is False. Default is False.
-        models : Optional, optional
+        models : Optional[List[SurvivalPredictor]], optional
             A list of tausurv survival models to use for the state learner. If None, use the default library. Default is None.
-        censoring_models: Optional, optional
+        censoring_models: Optional[List[SurvivalPredictor]], optional
             A list of tausurv models to use for the censoring model. If None, use the same models for risk and censoring (default library if models is None). Default is None.
-        propensity_score_models : Optional, optional
+        propensity_score_models : Optional[List[ClassifierMixin]], optional
             A list of models to use for the propensity score stacking classifier. If None, use the default library. Default is None.
         propensity_score_calibration_method : Optional[Literal["isotonic", "sigmoid"]], optional
             The calibration method to use for the propensity score model. If None, no calibration is performed. Default is None.
