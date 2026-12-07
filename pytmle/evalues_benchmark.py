@@ -6,7 +6,7 @@ import matplotlib.pyplot as plt
 from scipy.stats import norm
 from typing import Generator, List, Tuple
 
-from ._random import _spawn
+from ._random import _seed_int, _spawn
 
 
 class EvaluesBenchmark:
@@ -74,7 +74,13 @@ class EvaluesBenchmark:
             tmle.mlflow_logging = False
             # feature is not dropped but set to np.nan for model-specific handling
             tmle._X[:, i] = np.nan
-            tmle.fit(max_updates=max_updates, seed=feature_seeds[i], **kwargs)
+            # ``feature_seeds`` are spawned SeedSequence children, while the
+            # public fit API accepts plain integer seeds.
+            tmle.fit(
+                max_updates=max_updates,
+                seed=_seed_int(feature_seeds[i]),
+                **kwargs,
+            )
             # get ratio estimates for the benchmark model
             rr = tmle.predict("rr")
             # keep only estimates that converged

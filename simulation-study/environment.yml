@@ -2,17 +2,22 @@ name: pytmle-sim
 channels:
   - conda-forge
 dependencies:
-  - python=3.10
+  # tausurv ships cp312-abi3 wheels and requires Python >= 3.12.
+  - python=3.12
   - pip
-  - numpy
+  # tausurv requires numpy >= 2.0 and scipy >= 1.13.
+  - numpy>=2.0
   - pandas
-  - scipy
+  - scipy>=1.13
   - pyyaml
   - pyarrow
-  - scikit-learn
+  # Keep this pair together: scikit-survival 0.25 requires scikit-learn < 1.8.
+  - scikit-learn=1.7.2
   - matplotlib
   - seaborn
   - pytest
+  # sim/bench_stage2.py imports psutil directly; do not rely on mlflow for it.
+  - psutil
   - ipykernel
   - r-base
   - r-survival
@@ -28,9 +33,11 @@ dependencies:
   - make
   - pkg-config
   - pip:
+      # tausurv does not declare torch, but pytmle's default DeepHit model needs it.
       - torch
-      - pycox
-      - scikit-survival
+      - tausurv>=0.2.0
+      # Still imported directly by sim/nuisance.py (not by pytmle any more).
+      - scikit-survival==0.25.0
       - mlflow
       - tqdm
       - sqlparse

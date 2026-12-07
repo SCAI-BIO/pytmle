@@ -142,6 +142,23 @@ def test_stratified_kfold_is_seeded():
     assert first != unseeded
 
 
+def test_evalues_benchmark_accepts_root_seed(mock_main_class_inputs):
+    """Spawned E-value seeds must be converted to integer fit seeds."""
+    data = mock_main_class_inputs["data"][COVARIATES].copy()
+    initial_estimates = copy.deepcopy(mock_main_class_inputs["initial_estimates"])
+    tmle = PyTMLE(
+        data=data,
+        target_times=TARGET_TIMES,
+        initial_estimates=initial_estimates,
+        evalues_benchmark=True,
+    )
+    tmle.fit(max_updates=10, cv_folds=2, seed=7)
+
+    results = tmle.evalues_benchmark.benchmarking_results
+    assert results is not None
+    assert set(results["benchmark_feature"]) == {"x1", "x2", "x3"}
+
+
 @pytest.mark.slow
 def test_default_library_reproducible(seed):
     df = get_mock_input_data(n_samples=200, seed=seed)

@@ -1,3 +1,4 @@
+import inspect
 import mlflow
 import numpy as np
 import pandas as pd
@@ -9,14 +10,161 @@ from sklearn.ensemble import (
     StackingClassifier,
 )
 from sklearn.model_selection import cross_val_predict, StratifiedKFold
-from typing import Tuple, Optional, Any, List, Literal, Union
+from typing import Tuple, Optional, List, Literal
 from copy import deepcopy
 import time
 import warnings
 
-from ._random import _seed_int, _seed_torch, _spawn
-from .pycox_wrapper import PycoxWrapper, PycoxWrapperCauseSpecific, wrap_model
+from tausurv.predictor import (
+    CauseSpecificPredictor,
+    CompetingRisksPredictor,
+    SurvivalPredictor,
+)
+
+from ._random import _seed_int, _spawn
 from .initial_estimates_default_models import get_default_models
+
+
+def _is_neural_model(model: SurvivalPredictor) -> bool:
+    """Whether a tausurv model is a torch-backed ``tausurv.nn`` estimator."""
+    return type(model).__module__.startswith("tausurv.nn")
+
+
+def _validate_survival_models(models: List[SurvivalPredictor]) -> None:
+    """Reject anything that is not a tausurv predictor."""
+    for model in models:
+        if model is not None and not isinstance(model, SurvivalPredictor):
+            raise TypeError(
+                f"Unsupported survival model {type(model).__module__}."
+                f"{type(model).__name__}; PyTMLE accepts only tausurv "
+                "predictors (tausurv.predictor.SurvivalPredictor)."
+            )
+
+
+def _prepare_survival_model(model: SurvivalPredictor, 
+                            event_indicator: np.ndarray):
+    """Adapt a tausurv model to a per-fold competing-risks predictor.
+
+    Single-event models are composed into one model per cause with
+    ``CauseSpecificPredictor`` whenever the full data contain more than one
+    cause. Using the full-data indicator keeps the number of cause columns
+    identical across folds. ``event_indicator`` must therefore be the full
+    data indicator, not a training-fold subset.
+    """
+    _validate_survival_models([model])
+    n_causes = len(np.unique(event_indicator)) - 1
+    missing_mode = "zero" if _is_neural_model(model) else "remove"
+
+    if isinstance(model, CompetingRisksPredictor):
+        configured = getattr(model, "n_causes", None)
+        if configured is not None and configured != n_causes:
+            raise ValueError(
+                f"{type(model).__name__} has n_causes={configured}, but the "
+                f"event indicator implies {n_causes} causes. Construct the "
+                "model with the matching n_causes."
+            )
+        prepared = model
+    elif n_causes > 1:
+        prepared = CauseSpecificPredictor(lambda: deepcopy(model), n_causes)
+    else:
+        prepared = model
+
+    # Consumed by the fit/predict helpers below. Set on the per-fold copy.
+    prepared._pytmle_missing_mode = missing_mode
+    return prepared
+
+
+def _handle_all_missing_columns(input: np.ndarray, mode: str) -> np.ndarray:
+    """Handle all-missing columns produced by the E-values benchmark.
+
+    Classical models (e.g. CoxPH) need the singular all-zero column removed;
+    neural models need the input width kept, so the column is zeroed instead.
+    """
+    all_missing = np.isnan(input).all(axis=0)
+    if mode == "remove":
+        return input[:, ~all_missing]
+    if mode == "zero":
+        input = input.copy()
+        input[:, all_missing] = 0.0
+        return input
+    raise ValueError(f"Invalid mode. Choose 'remove' or 'zero', got {mode!r}.")
+
+
+def _fit_survival_model(
+    model: SurvivalPredictor,
+    X: np.ndarray,
+    event_time: np.ndarray,
+    event_indicator: np.ndarray,
+    *,
+    n_epochs: int,
+    batch_size: int,
+    verbose: bool,
+    seed=None,
+) -> None:
+    """Fit a prepared tausurv predictor, forwarding only supported kwargs."""
+    X = _handle_all_missing_columns(
+        X, getattr(model, "_pytmle_missing_mode", "remove")
+    )
+    params = inspect.signature(model.fit).parameters
+    kwargs = {}
+    if "epochs" in params:
+        kwargs["epochs"] = n_epochs
+    if "batch_size" in params:
+        kwargs["batch_size"] = batch_size
+    if "verbose" in params:
+        kwargs["verbose"] = bool(verbose)
+    if "seed" in params and seed is not None:
+        kwargs["seed"] = _seed_int(seed)
+    if "device" in params:
+        import torch
+
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        if hasattr(model, "to"):
+            model.to(device)
+        kwargs["device"] = device
+    model.fit(X, event_time, event_indicator, **kwargs)
+
+
+def _predict_survival(model: SurvivalPredictor, X: np.ndarray, jumps: np.ndarray) -> np.ndarray:
+    """Return the event-free survival function at ``jumps``."""
+    X = _handle_all_missing_columns(
+        X, getattr(model, "_pytmle_missing_mode", "remove")
+    )
+    return model.predict_survival_function(X, times=jumps)
+
+
+def _predict_cumulative_hazard(model: SurvivalPredictor, X: np.ndarray, jumps: np.ndarray) -> np.ndarray:
+    """Return cumulative hazards with shape ``(n, len(jumps), n_causes)``.
+
+    Competing-risks predictors expose per-cause cumulative incidence, from
+    which the cause-specific hazard increments follow as
+    ``dLambda_k(t) = dF_k(t) / S(t-)``. Single-event models expose the
+    cumulative hazard directly.
+    """
+    X = _handle_all_missing_columns(
+        X, getattr(model, "_pytmle_missing_mode", "remove")
+    )
+    if isinstance(model, CompetingRisksPredictor):
+        cif = model.predict_cif(X, times=jumps)  # (n, n_causes, len(jumps))
+        surv = np.clip(1.0 - cif.sum(axis=1), 0.0, 1.0)
+        lagged_surv = np.concatenate(
+            [np.ones((surv.shape[0], 1)), surv[:, :-1]], axis=1
+        )
+        cif = np.transpose(cif, (0, 2, 1))  # (n, len(jumps), n_causes)
+        increments = np.diff(cif, axis=1, prepend=0)
+        # Once survival reaches zero the CIF can no longer grow, so the
+        # increment is zero and the 0/0 ratio is defined to be zero. This
+        # happens with late-time cause-specific Cox fits whose risk set
+        # collapses to a single observation.
+        lagged_surv = lagged_surv[..., np.newaxis]
+        increments = np.divide(
+            increments,
+            lagged_surv,
+            out=np.zeros_like(increments),
+            where=lagged_surv > 0.0,
+        )
+        return np.cumsum(increments, axis=1)
+    return model.predict_cumulative_hazard(X, times=jumps)[..., np.newaxis]
 
 
 def _stratified_kfold(cv_folds: int, seed) -> StratifiedKFold:
@@ -167,10 +315,7 @@ def fit_state_learner(
     cv_folds: int,
     return_model: bool,
     models,
-    labtrans,
     censoring_models,
-    censoring_labtrans,
-    additional_inputs: Optional[Tuple],
     max_time: float,
     n_epochs: int = 100,
     batch_size: int = 128,
@@ -187,7 +332,6 @@ def fit_state_learner(
     Optional[np.ndarray],
     Optional[np.ndarray],
     dict,
-    Optional[Any],
     pd.DataFrame,
 ]:
     """
@@ -212,14 +356,8 @@ def fit_state_learner(
         Whether to return the fitted model.
     models :
         The risk models (also used for censoring if not specified separately).
-    labtrans :
-        The label transformer.
     censoring_models :
         The censoring models.
-    censoring_labtrans :
-        The label transformer for the censoring models.
-    additional_inputs :
-        Additional inputs to the models (for pycox models; need to be compatible with torchtuples). Default is None.
     max_time :
         The time up to which the hazard functions are evaluated.
     risk_models :
@@ -266,7 +404,7 @@ def fit_state_learner(
     time_grid = np.linspace(0, max_time, 100)
     # If no models are provided, use the default models
     if models is None and censoring_models is None:
-        risks_models, censoring_models, labtrans = get_default_models(
+        risks_models, censoring_models = get_default_models(
             event_times=event_times,
             event_indicator=event_indicator,
             input_size=X.shape[1] + 1,  # number of covariates + treatment
@@ -287,7 +425,6 @@ def fit_state_learner(
         else:
             risks_models = models if fit_risks_model else [None]
             censoring_models = models if fit_censoring_model else [None]
-        censoring_labtrans = labtrans
     # If both models and censoring_models provided, set both separately
     elif models is not None and censoring_models is not None:
         if not isinstance(models, list):
@@ -303,24 +440,8 @@ def fit_state_learner(
         raise ValueError("Also provide 'models' when specifying 'censoring_models'.")
 
 
-    if not isinstance(labtrans, list):
-        if labtrans is None:
-            labtrans = [None] * len(models)
-        else:
-            labtrans = [labtrans]
-    if not isinstance(censoring_labtrans, list):
-        if censoring_labtrans is None:
-            censoring_labtrans = [None] * len(censoring_models)
-        else:
-            censoring_labtrans = [censoring_labtrans]
-    risks_label_transformers = labtrans if fit_risks_model else [None]
-    censoring_label_transformers = censoring_labtrans if fit_censoring_model else [None]
-    if (fit_risks_model and len(risks_models) != len(labtrans)) or (
-        fit_censoring_model and len(censoring_models) != len(censoring_labtrans)
-    ):
-        raise ValueError(
-            "The number of models and label transformers must be the same."
-        )
+    _validate_survival_models(risks_models)
+    _validate_survival_models(censoring_models)
 
     # One fold-training stream per model. Only the default library is seeded;
     # user-supplied models keep their own random_state/seed.
@@ -335,51 +456,19 @@ def fit_state_learner(
     risk_models_cache_dict = {}
     censoring_models_cache_dict = {}
     best_pairs_dict = {}
-    final_labtrans = None
     min_loss = np.inf
 
     # one object for consistent stratified k-fold cross fitting
     skf = _stratified_kfold(cv_folds, split_seed)
 
-    for risk_idx, (risks_model, risks_labtrans) in enumerate(
-        zip(risks_models, risks_label_transformers)
-    ):
-        for cens_idx, (censoring_model, censoring_labtrans) in enumerate(
-            zip(censoring_models, censoring_label_transformers)
-        ):
+    # One common evaluation grid: every tausurv model predicts at these times.
+    jumps = np.unique(event_times)
+
+    for risk_idx, risks_model in enumerate(risks_models):
+        for cens_idx, censoring_model in enumerate(censoring_models):
 
             # keep track of the time taken for each model combination
             start_time = time.time()
-            # Combine the label transformers
-            if risks_labtrans == censoring_labtrans:
-                combined_labtrans = risks_labtrans
-            elif risks_labtrans is None and censoring_labtrans is not None:
-                combined_labtrans = censoring_labtrans
-            elif risks_labtrans is not None and censoring_labtrans is None:
-                combined_labtrans = risks_labtrans
-            else:
-                # chain the transformations if they are different
-                class CombinedLabtrans:
-                    def __init__(self, risks_lt, censoring_lt):
-                        self.risks_lt = risks_lt
-                        self.censoring_lt = censoring_lt
-
-                    def transform(self, durations, events):
-                        # first transform using risks labtrans
-                        durations, events = self.risks_lt.transform(durations=durations, events=events)
-                        # map durations back to labtrans cut boundaries
-                        durations = self.risks_lt.cuts[durations]
-
-                        # finally transofrm using censoring labtrans
-                        return self.censoring_lt.transform(durations, events)
-
-                    @property
-                    def cuts(self):
-                        return self.censoring_lt.cuts
-                    
-                if len(risks_labtrans.cuts) != len(censoring_labtrans.cuts):
-                    raise RuntimeError("Label transformers need to have the same number of cut points")
-                combined_labtrans = CombinedLabtrans(risks_labtrans, censoring_labtrans)
 
             # Get the counting processes per event type and stack all cumulative hazards
             grid_mat = np.tile(time_grid, (X.shape[0], 1))
@@ -387,17 +476,12 @@ def fit_state_learner(
             chfs_list = []
             events_by_cause_list = []
 
-            if combined_labtrans is not None:
-                jumps = combined_labtrans.cuts
-            else:
-                jumps = np.unique(event_times)
-
             # cross-fit the risk and censoring models
             try:
                 if fit_risks_model:
-                    if (risks_model, combined_labtrans) in risk_models_cache_dict:
-                        # if risk model has already been fitted with the given label transformer, just load it from the dictionary
-                        risks_models_fitted = risk_models_cache_dict[(risks_model, combined_labtrans)]
+                    if risks_model in risk_models_cache_dict:
+                        # if the risk model has already been fitted, reuse it
+                        risks_models_fitted = risk_models_cache_dict[risks_model]
                     else:
                         risks_models_fitted = cross_fit_model(
                             skf=skf,
@@ -405,15 +489,13 @@ def fit_state_learner(
                             trt=trt,
                             event_times=event_times,
                             event_indicator=event_indicator,
-                            labtrans=combined_labtrans,
                             model=risks_model,
-                            additional_inputs=additional_inputs,
                             n_epochs=n_epochs,
                             batch_size=batch_size,
                             verbose=verbose >= 4,
                             seed=risk_model_seeds[risk_idx],
                         )
-                        risk_models_cache_dict[(risks_model, combined_labtrans)] = risks_models_fitted
+                        risk_models_cache_dict[risks_model] = risks_models_fitted
                     # get out-of-fold predictions
                     (
                         surv_1_i,
@@ -428,7 +510,6 @@ def fit_state_learner(
                         trt=trt,
                         event_indicator=event_indicator,
                         jumps=jumps,
-                        additional_inputs=additional_inputs,
                     )
                     causes = np.unique(event_indicator[event_indicator != 0])
                     for c in causes:
@@ -445,9 +526,9 @@ def fit_state_learner(
                     chfs_list.append(-np.log(precomputed_event_free_survival))
 
                 if fit_censoring_model:
-                    if (censoring_model, combined_labtrans) in censoring_models_cache_dict:
-                        # if censoring model has already been fitted with the given label transformer, just load it from the dictionary
-                        censoring_models_fitted = censoring_models_cache_dict[(censoring_model, combined_labtrans)]
+                    if censoring_model in censoring_models_cache_dict:
+                        # if the censoring model has already been fitted, reuse it
+                        censoring_models_fitted = censoring_models_cache_dict[censoring_model]
                     else:
                         censoring_models_fitted = cross_fit_model(
                             skf=skf,
@@ -455,15 +536,13 @@ def fit_state_learner(
                             trt=trt,
                             event_times=event_times,
                             event_indicator=event_indicator==0,
-                            labtrans=combined_labtrans,
                             model=censoring_model,
-                            additional_inputs=additional_inputs,
                             n_epochs=n_epochs,
                             batch_size=batch_size,
                             verbose=verbose >= 4,
                             seed=censoring_model_seeds[cens_idx],
                         )
-                        censoring_models_cache_dict[(censoring_model, combined_labtrans)] = censoring_models_fitted
+                        censoring_models_cache_dict[censoring_model] = censoring_models_fitted
                     # get out-of-fold predictions
                     (
                         cens_surv_1_i,
@@ -478,7 +557,6 @@ def fit_state_learner(
                         trt=trt,
                         event_indicator=event_indicator==0,
                         jumps=jumps,
-                        additional_inputs=additional_inputs,
                     )
                     chfs_list.append(cens_cumhaz_f_i[..., 0])
                 else:
@@ -551,7 +629,6 @@ def fit_state_learner(
                     else:
                         cens_surv_1 = None
                         cens_surv_0 = None
-                    final_labtrans = combined_labtrans
                     if return_model:
                         if fit_risks_model:
                             best_pairs_dict.update({f"risks_model_{k}": v for k, v in risks_models_fitted.items()})
@@ -566,6 +643,12 @@ def fit_state_learner(
                         RuntimeWarning,
                     )
                 continue
+
+    if not loss_list:
+        raise RuntimeError(
+            "All initial-estimate model combinations failed; see warnings above."
+        )
+
     loss_df = pd.DataFrame(loss_list).sort_values(by="loss")
     if return_model:
         return (
@@ -576,7 +659,6 @@ def fit_state_learner(
             cens_surv_1,
             cens_surv_0,
             best_pairs_dict,
-            final_labtrans,
             loss_df,
         )
     return (
@@ -587,7 +669,6 @@ def fit_state_learner(
         cens_surv_1,
         cens_surv_0,
         {},
-        final_labtrans,
         loss_df,
     )
 
@@ -598,23 +679,12 @@ def cross_fit_model(
     trt: np.ndarray,
     event_times: np.ndarray,
     event_indicator: np.ndarray,
-    labtrans,
     model,
-    additional_inputs: Optional[Tuple],
     n_epochs: int,
     batch_size: int,
     verbose: bool,
     seed=None,
 ):
-
-    if additional_inputs is not None:
-        if not isinstance(additional_inputs, tuple):
-            additional_inputs = (additional_inputs,)
-        for a in additional_inputs:
-            if X.shape[0] != a.shape[0]:
-                raise ValueError(
-                    "The first dimension of all additional inputs must match the number of samples in X."
-                )
 
     models = {}
     splits = list(skf.split(X, trt))
@@ -625,56 +695,34 @@ def cross_fit_model(
         trt_train = trt[train_indices]
         event_times_train = event_times[train_indices]
         event_indicator_train = event_indicator[train_indices]
-        if additional_inputs is not None:
-            additional_inputs_train = ()
-            for a in additional_inputs:
-                additional_inputs_train += (a[train_indices],)
-        else:
-            additional_inputs_train = None
+
         input = np.column_stack((trt_train, X_train)).astype(np.float32)
 
-
-        model_i = wrap_model(
-            deepcopy(model),
-            labtrans=labtrans,
-            all_times=event_times,
-            all_events=event_indicator,
-            input_size=X.shape[1] + 1,
-            verbose=verbose,
-        )
-        labels = (
+        # Prepare from the full-data indicator so every fold has the same
+        # number of cause-specific models.
+        model_i = _prepare_survival_model(deepcopy(model), event_indicator)
+        _fit_survival_model(
+            model_i,
+            input,
             event_times_train.astype(np.float32),
             event_indicator_train.astype(int),
-        )
-
-        # Reproducible DataLoader shuffling and dropout for the default pycox
-        # models. This is a global torch seed, so it is applied only when the
-        # caller supplied one (the default library).
-        if getattr(model_i, "model_type", None) in ("pycox_single", "pycox_cr"):
-            _seed_torch(fold_seeds[i])
-
-        model_i.fit(
-            input,
-            labels,
+            n_epochs=n_epochs,
             batch_size=batch_size,
-            epochs=n_epochs,
             verbose=verbose,
-            additional_inputs=additional_inputs_train,
-        )  # type: ignore
+            seed=fold_seeds[i],
+        )
         models[f"fold_{i}"] = model_i
-
 
     return models
 
 
 def predict_oof(
-    models_per_fold: dict[str, Union[PycoxWrapperCauseSpecific, PycoxWrapper]],
+    models_per_fold: dict,
     skf: StratifiedKFold,
     X: np.ndarray,
     trt: np.ndarray,
     event_indicator: np.ndarray,
     jumps: np.ndarray,
-    additional_inputs: Optional[Tuple],
 ):
     num_risks = len(np.unique(event_indicator)) - 1  # subtract 1 for censoring
 
@@ -689,12 +737,6 @@ def predict_oof(
 
         X_val = X[val_indices]
         trt_val = trt[val_indices]
-        if additional_inputs is not None:
-            additional_inputs_val = ()
-            for a in additional_inputs:
-                additional_inputs_val += (a[val_indices],)
-        else:
-            additional_inputs_val = None
 
         # counterfactual
         X_val_1 = np.column_stack((np.ones_like(trt_val), X_val)).astype(np.float32)
@@ -702,18 +744,12 @@ def predict_oof(
         # factual
         X_val_f = np.column_stack((trt_val, X_val)).astype(np.float32)
 
-        surv_1[val_indices] = model_i.predict_surv(X_val_1, additional_inputs_val)
-        surv_0[val_indices] = model_i.predict_surv(X_val_0, additional_inputs_val)
-        cumhaz_1[val_indices] = model_i.predict_cumhaz(
-            X_val_1, additional_inputs_val
-        )
-        cumhaz_0[val_indices] = model_i.predict_cumhaz(
-            X_val_0, additional_inputs_val
-        )
-        cumhaz_f[val_indices] = model_i.predict_cumhaz(
-            X_val_f, additional_inputs_val
-        )
-        
+        surv_1[val_indices] = _predict_survival(model_i, X_val_1, jumps)
+        surv_0[val_indices] = _predict_survival(model_i, X_val_0, jumps)
+        cumhaz_1[val_indices] = _predict_cumulative_hazard(model_i, X_val_1, jumps)
+        cumhaz_0[val_indices] = _predict_cumulative_hazard(model_i, X_val_0, jumps)
+        cumhaz_f[val_indices] = _predict_cumulative_hazard(model_i, X_val_f, jumps)
+
     return (
         surv_1,
         surv_0,
